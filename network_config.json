@@ -1,0 +1,10 @@
+{
+    "server_host": "0.0.0.0",
+    "server_port": 5000,
+    "central_server": "10.73.211.22",
+    "node_name": "central-server",
+    "node_group": "servers",
+    "use_central_db": false,
+    "forward_alerts": false,
+    "sync_interval": 60
+}

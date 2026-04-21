@@ -1,0 +1,7 @@
+*.log
+*.db
+*.db-shm
+*.db-wal
+reports/
+__pycache__/
+*.pyc
