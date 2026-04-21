@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from flask import Flask, request, jsonify, render_template_string, send_file, make_response
 from flask_cors import CORS
-import pandas as pd
+
+# Try to import pandas, but work without it
+try:
+    import pandas as pd
+    PANDAS_AVAILABLE = True
+except ImportError:
+    PANDAS_AVAILABLE = False
+    logging.warning("pandas not available - Excel export disabled")
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -345,14 +352,14 @@ class CentralDatabase:
         
         # Node count
         cursor.execute("SELECT COUNT(*) as count FROM nodes WHERE status = 'active'")
-        active_nodes = cursor.fetchone()[0]
+        active_nodes = cursor.fetchone()[0] or 0
         
         cursor.execute("SELECT COUNT(*) as count FROM nodes")
-        total_nodes = cursor.fetchone()[0]
+        total_nodes = cursor.fetchone()[0] or 0
         
         # Alert stats
         cursor.execute("SELECT COUNT(*) as count FROM alerts")
-        total_alerts = cursor.fetchone()[0]
+        total_alerts = cursor.fetchone()[0] or 0
         
         cursor.execute("""
             SELECT severity, COUNT(*) as count 
@@ -366,15 +373,15 @@ class CentralDatabase:
             SELECT COUNT(*) as count FROM alerts 
             WHERE alert_time > datetime('now', '-1 day')
         """)
-        recent_alerts = cursor.fetchone()[0]
+        recent_alerts = cursor.fetchone()[0] or 0
         
         # File history stats
         cursor.execute("SELECT COUNT(*) as count FROM file_history")
-        total_events = cursor.fetchone()[0]
+        total_events = cursor.fetchone()[0] or 0
         
         # Unique files tracked
         cursor.execute("SELECT COUNT(DISTINCT file_path) as count FROM file_history")
-        unique_files = cursor.fetchone()[0]
+        unique_files = cursor.fetchone()[0] or 0
         
         conn.close()
         
@@ -446,14 +453,19 @@ class ReportExporter:
     @staticmethod
     def _to_csv(data: List[Dict], filepath: Path) -> Dict:
         """Export to CSV"""
+        import csv
+        
         if not data:
             # Create empty CSV with headers
-            df = pd.DataFrame(columns=['alert_time', 'node_name', 'alert_type', 'severity', 
-                                       'file_path', 'user_name', 'process_name', 'risk_score'])
+            with open(filepath, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(['alert_time', 'node_name', 'alert_type', 'severity', 
+                                'file_path', 'user_name', 'process_name', 'risk_score'])
         else:
-            df = pd.DataFrame(data)
-        
-        df.to_csv(filepath, index=False)
+            with open(filepath, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=data[0].keys())
+                writer.writeheader()
+                writer.writerows(data)
         
         return {
             'filepath': str(filepath),
@@ -486,40 +498,51 @@ class ReportExporter:
     @staticmethod
     def _to_excel(data: List[Dict], filepath: Path) -> Dict:
         """Export to Excel with multiple sheets"""
-        with pd.ExcelWriter(filepath, engine='openpyxl') as writer:
-            # Main data sheet
-            if data:
-                df = pd.DataFrame(data)
-                df.to_excel(writer, sheet_name='Alerts', index=False)
-                
-                # Summary sheet
-                summary = ReportExporter._create_summary(data)
-                summary_df = pd.DataFrame([summary])
-                summary_df.to_excel(writer, sheet_name='Summary', index=False)
-                
-                # Severity breakdown sheet
-                severity_df = pd.DataFrame(list(summary['severity_breakdown'].items()), 
-                                           columns=['Severity', 'Count'])
-                severity_df.to_excel(writer, sheet_name='Severity Breakdown', index=False)
-                
-                # Node breakdown sheet
-                node_counts = {}
-                for alert in data:
-                    node = alert.get('node_name', 'unknown')
-                    node_counts[node] = node_counts.get(node, 0) + 1
-                node_df = pd.DataFrame(list(node_counts.items()), columns=['Node', 'Alert Count'])
-                node_df.to_excel(writer, sheet_name='Node Breakdown', index=False)
-            else:
-                # Empty DataFrame
-                pd.DataFrame().to_excel(writer, sheet_name='No Data', index=False)
+        if not PANDAS_AVAILABLE:
+            # Fallback to CSV if pandas not available
+            logger.warning("pandas not available, falling back to CSV")
+            return ReportExporter._to_csv(data, filepath.with_suffix('.csv'))
         
-        return {
-            'filepath': str(filepath),
-            'filename': filepath.name,
-            'format': 'excel',
-            'record_count': len(data),
-            'file_size': filepath.stat().st_size
-        }
+        try:
+            with pd.ExcelWriter(filepath, engine='openpyxl') as writer:
+                # Main data sheet
+                if data:
+                    df = pd.DataFrame(data)
+                    df.to_excel(writer, sheet_name='Alerts', index=False)
+                    
+                    # Summary sheet
+                    summary = ReportExporter._create_summary(data)
+                    summary_df = pd.DataFrame([summary])
+                    summary_df.to_excel(writer, sheet_name='Summary', index=False)
+                    
+                    # Severity breakdown sheet
+                    severity_df = pd.DataFrame(list(summary['severity_breakdown'].items()), 
+                                               columns=['Severity', 'Count'])
+                    severity_df.to_excel(writer, sheet_name='Severity Breakdown', index=False)
+                    
+                    # Node breakdown sheet
+                    node_counts = {}
+                    for alert in data:
+                        node = alert.get('node_name', 'unknown')
+                        node_counts[node] = node_counts.get(node, 0) + 1
+                    node_df = pd.DataFrame(list(node_counts.items()), columns=['Node', 'Alert Count'])
+                    node_df.to_excel(writer, sheet_name='Node Breakdown', index=False)
+                else:
+                    # Empty DataFrame
+                    pd.DataFrame().to_excel(writer, sheet_name='No Data', index=False)
+            
+            return {
+                'filepath': str(filepath),
+                'filename': filepath.name,
+                'format': 'excel',
+                'record_count': len(data),
+                'file_size': filepath.stat().st_size
+            }
+        except Exception as e:
+            logger.error(f"Excel export failed: {e}")
+            # Fallback to CSV
+            csv_path = filepath.with_suffix('.csv')
+            return ReportExporter._to_csv(data, csv_path)
     
     @staticmethod
     def _to_html(data: List[Dict], filepath: Path) -> Dict:
@@ -530,7 +553,7 @@ class ReportExporter:
         <head>
             <title>SmartFileGuard - Alert Export</title>
             <style>
-                body {{ font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }}
+                body {{ font-family: 'Segoe UI', Arial, sans-serif; margin: 20px; background: #f5f5f5; }}
                 h1 {{ color: #2c3e50; }}
                 .summary {{ background: white; padding: 20px; border-radius: 8px; margin-bottom: 20px; }}
                 table {{ width: 100%; background: white; border-collapse: collapse; border-radius: 8px; overflow: hidden; }}
@@ -580,11 +603,11 @@ class ReportExporter:
             
             html_content += f"""
                     <tr>
-                        <td>{alert.get('alert_time', '')[:19]}</td>
+                        <td>{alert.get('alert_time', '')[:19] if alert.get('alert_time') else '-'}</td>
                         <td>{alert.get('node_name', '-')}</td>
                         <td>{alert.get('alert_type', '-')[:30]}</td>
                         <td class="{severity_class}">{alert.get('severity', '-')}</td>
-                        <td>{alert.get('file_path', '-').split('/')[-1][:40]}</td>
+                        <td>{alert.get('file_path', '-').split('/')[-1][:40] if alert.get('file_path') else '-'}</td>
                         <td>{alert.get('user_name', '-')}</td>
                         <td>{risk_pct}</td>
                     </tr>
@@ -619,7 +642,10 @@ class ReportExporter:
         
         for alert in data:
             severity = alert.get('severity', 'LOW')
-            severity_counts[severity] = severity_counts.get(severity, 0) + 1
+            if severity in severity_counts:
+                severity_counts[severity] += 1
+            else:
+                severity_counts[severity] = 1
             
             node = alert.get('node_name', 'unknown')
             node_counts[node] = node_counts.get(node, 0) + 1
@@ -765,9 +791,9 @@ def generate_alerts_report():
     
     # Get parameters
     if request.method == 'POST':
-        params = request.json
+        params = request.json or {}
     else:
-        params = request.args
+        params = request.args.to_dict()
     
     format_type = params.get('format', 'csv')
     node_name = params.get('node', 'all')
@@ -825,9 +851,9 @@ def generate_file_history_report():
         return jsonify({'error': 'Invalid API key'}), 401
     
     if request.method == 'POST':
-        params = request.json
+        params = request.json or {}
     else:
-        params = request.args
+        params = request.args.to_dict()
     
     format_type = params.get('format', 'csv')
     node_name = params.get('node', 'all')
@@ -888,9 +914,9 @@ def generate_summary_report():
     # Get alerts by node for summary
     nodes_detail = []
     for node in nodes:
-        node_alerts = db.get_alerts(node_name=node['node_name'], limit=1)
+        node_alerts = db.get_alerts(node_name=node['node_name'], limit=1000)
         nodes_detail.append({
-            'node_name': node['node_name'],
+            'node_name': node.get('node_name', 'unknown'),
             'node_group': node.get('node_group'),
             'last_seen': node.get('last_seen'),
             'status': node.get('status'),
@@ -909,15 +935,12 @@ def generate_summary_report():
     
     # Get time range
     alerts = db.get_alerts(limit=1)
-    if alerts:
+    if alerts and alerts[0].get('alert_time'):
         summary['time_range']['newest_alert'] = alerts[0].get('alert_time')
     
-    old_alerts = db.get_alerts(limit=1)
-    if old_alerts:
-        # Get oldest by reversing order
-        old = db.get_alerts(limit=10000)
-        if old:
-            summary['time_range']['oldest_alert'] = old[-1].get('alert_time') if len(old) > 1 else old[0].get('alert_time')
+    old_alerts = db.get_alerts(limit=10000)
+    if old_alerts and old_alerts[-1].get('alert_time'):
+        summary['time_range']['oldest_alert'] = old_alerts[-1].get('alert_time')
     
     format_type = request.args.get('format', 'json')
     
@@ -929,35 +952,19 @@ def generate_summary_report():
         filename = f"summary_report_{timestamp}.csv"
         filepath = REPORTS_DIR / filename
         
-        # Flatten summary for CSV
-        flat_data = [{
-            'metric': 'active_nodes',
-            'value': stats['active_nodes']
-        }, {
-            'metric': 'total_nodes',
-            'value': stats['total_nodes']
-        }, {
-            'metric': 'total_alerts',
-            'value': stats['total_alerts']
-        }, {
-            'metric': 'recent_alerts_24h',
-            'value': stats['recent_alerts_24h']
-        }, {
-            'metric': 'total_file_events',
-            'value': stats['total_file_events']
-        }, {
-            'metric': 'unique_files_tracked',
-            'value': stats['unique_files_tracked']
-        }]
-        
-        for severity, count in stats.get('severity_breakdown', {}).items():
-            flat_data.append({
-                'metric': f'severity_{severity.lower()}',
-                'value': count
-            })
-        
-        df = pd.DataFrame(flat_data)
-        df.to_csv(filepath, index=False)
+        import csv
+        with open(filepath, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Metric', 'Value'])
+            writer.writerow(['active_nodes', stats.get('active_nodes', 0)])
+            writer.writerow(['total_nodes', stats.get('total_nodes', 0)])
+            writer.writerow(['total_alerts', stats.get('total_alerts', 0)])
+            writer.writerow(['recent_alerts_24h', stats.get('recent_alerts_24h', 0)])
+            writer.writerow(['total_file_events', stats.get('total_file_events', 0)])
+            writer.writerow(['unique_files_tracked', stats.get('unique_files_tracked', 0)])
+            
+            for severity, count in stats.get('severity_breakdown', {}).items():
+                writer.writerow([f'severity_{severity.lower()}', count])
         
         if request.args.get('download', 'false').lower() == 'true':
             return send_file(
@@ -992,6 +999,8 @@ def list_reports():
         report['file_exists'] = os.path.exists(filepath) if filepath else False
         if report['file_exists']:
             report['file_size'] = os.path.getsize(filepath)
+        else:
+            report['file_size'] = 0
     
     return jsonify({'reports': reports, 'count': len(reports)})
 
@@ -1003,6 +1012,7 @@ def download_report(filename):
     if api_key != NetworkConfig.API_KEY:
         return jsonify({'error': 'Invalid API key'}), 401
     
+    # Check in reports directory
     filepath = REPORTS_DIR / filename
     
     if not filepath.exists():
@@ -1031,7 +1041,7 @@ def delete_report(filename):
     try:
         os.remove(filepath)
         
-        # Remove from database (optional)
+        # Remove from database
         conn = db._get_conn()
         cursor = conn.cursor()
         cursor.execute("DELETE FROM reports WHERE file_path = ?", (str(filepath),))
@@ -1047,312 +1057,310 @@ def delete_report(filename):
 
 @app.route('/dashboard', methods=['GET'])
 def dashboard():
-    """Enhanced web dashboard with report generation UI"""
-    stats = db.get_stats()
-    nodes = db.get_nodes()
-    recent_alerts = db.get_alerts(limit=50)
-    reports = db.get_reports()
-    
-    html = '''
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>SmartFileGuard - Central Dashboard</title>
-        <style>
-            * { box-sizing: border-box; }
-            body { font-family: 'Segoe UI', Arial, sans-serif; margin: 0; background: #f0f2f5; }
-            .header { background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%); color: white; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
-            .header h1 { margin: 0; font-size: 24px; }
-            .header p { margin: 5px 0 0; opacity: 0.8; }
-            .container { max-width: 1400px; margin: 0 auto; padding: 20px; }
-            .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; margin-bottom: 30px; }
-            .stat-card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); text-align: center; transition: transform 0.2s; }
-            .stat-card:hover { transform: translateY(-2px); }
-            .stat-card h3 { margin: 0 0 10px; color: #7f8c8d; font-size: 14px; text-transform: uppercase; letter-spacing: 1px; }
-            .stat-card .value { font-size: 36px; font-weight: bold; color: #2c3e50; }
-            .card { background: white; border-radius: 12px; padding: 20px; margin-bottom: 30px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
-            .card h2 { margin: 0 0 20px; color: #2c3e50; font-size: 18px; border-left: 4px solid #3498db; padding-left: 15px; }
-            table { width: 100%; border-collapse: collapse; }
-            th, td { padding: 12px; text-align: left; border-bottom: 1px solid #e0e0e0; }
-            th { background: #f8f9fa; font-weight: 600; color: #495057; }
-            .critical { color: #e74c3c; font-weight: bold; }
-            .high { color: #e67e22; font-weight: bold; }
-            .medium { color: #f39c12; }
-            .low { color: #27ae60; }
-            .badge { display: inline-block; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: 500; }
-            .badge-active { background: #d4edda; color: #155724; }
-            .badge-inactive { background: #f8d7da; color: #721c24; }
-            .btn { display: inline-block; padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer; font-size: 14px; transition: all 0.2s; }
-            .btn-primary { background: #3498db; color: white; }
-            .btn-primary:hover { background: #2980b9; }
-            .btn-success { background: #27ae60; color: white; }
-            .btn-success:hover { background: #219a52; }
-            .btn-danger { background: #e74c3c; color: white; }
-            .btn-danger:hover { background: #c0392b; }
-            .btn-sm { padding: 4px 8px; font-size: 12px; }
-            .report-form { display: flex; gap: 15px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 20px; }
-            .form-group { display: flex; flex-direction: column; }
-            .form-group label { font-size: 12px; color: #7f8c8d; margin-bottom: 4px; }
-            .form-group select, .form-group input { padding: 8px 12px; border: 1px solid #ddd; border-radius: 6px; }
-            .tabs { display: flex; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #ddd; }
-            .tab { padding: 10px 20px; cursor: pointer; background: none; border: none; font-size: 14px; }
-            .tab.active { border-bottom: 2px solid #3498db; color: #3498db; font-weight: 600; }
-            .tab-content { display: none; }
-            .tab-content.active { display: block; }
-            .refresh-btn { float: right; background: #3498db; color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; margin-bottom: 15px; }
-            @media (max-width: 768px) { .stats-grid { grid-template-columns: repeat(2, 1fr); } .report-form { flex-direction: column; } }
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>🔒 SmartFileGuard Central Dashboard</h1>
-            <p>Real-time security monitoring across your network</p>
-        </div>
-        <div class="container">
-            <button class="refresh-btn" onclick="location.reload()">⟳ Refresh</button>
-            
-            <div class="stats-grid">
-                <div class="stat-card"><h3>Active Nodes</h3><div class="value">{active_nodes}</div></div>
-                <div class="stat-card"><h3>Total Alerts</h3><div class="value">{total_alerts}</div></div>
-                <div class="stat-card"><h3>Last 24h</h3><div class="value">{recent_alerts}</div></div>
-                <div class="stat-card"><h3>File Events</h3><div class="value">{total_events}</div></div>
+    """Safe dashboard (no crash even if data is None)"""
+    try:
+        stats = db.get_stats() or {}
+        nodes = db.get_nodes() or []
+        recent_alerts = db.get_alerts(limit=50) or []
+
+        # Safe helper
+        def safe(val, default='-'):
+            return str(val) if val is not None else default
+
+        def get_severity_class(severity):
+            classes = {
+                'CRITICAL': 'critical',
+                'HIGH': 'high',
+                'MEDIUM': 'medium',
+                'LOW': 'low'
+            }
+            return classes.get(str(severity).upper(), '')
+
+        # Build nodes table safely
+        if nodes:
+            nodes_rows = ''.join([
+                f"<tr>"
+                f"<td>{safe(n.get('node_name'))}</td>"
+                f"<td>{safe(n.get('node_group'))}</td>"
+                f"<td>{safe(n.get('ip_address'))}</td>"
+                f"<td>{safe(n.get('last_seen'))[:19] if n.get('last_seen') else '-'}</td>"
+                f"<td><span class='badge badge-{safe(n.get('status'))}'>{safe(n.get('status'))}</span></td>"
+                f"<td>{safe(n.get('version'))}</td>"
+                f"</tr>"
+                for n in nodes
+            ])
+        else:
+            nodes_rows = "<tr><td colspan='6'>No nodes yet</td></tr>"
+
+        # Build alerts table safely
+        if recent_alerts:
+            alerts_rows = ''.join([
+                f"<tr>"
+                f"<td>{safe(a.get('alert_time'))[:19] if a.get('alert_time') else '-'}</td>"
+                f"<td>{safe(a.get('node_name'))}</td>"
+                f"<td>{safe(a.get('alert_type'))[:30]}</td>"
+                f"<td class='{get_severity_class(a.get('severity'))}'>"
+                f"{safe(a.get('severity'))}</td>"
+                f"<td>{safe(a.get('file_path')).split('/')[-1][:30] if a.get('file_path') else '-'}</td>"
+                f"<td>{safe(a.get('user_name'))}</td>"
+                f"<td>{a.get('risk_score', 0):.0%}</td>"
+                f"</tr>"
+                for a in recent_alerts
+            ])
+        else:
+            alerts_rows = "<tr><td colspan='7'>No alerts yet</td></tr>"
+
+        # Get severity breakdown safely
+        severity_breakdown = stats.get('severity_breakdown', {})
+        
+        html = f'''
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>SmartFileGuard Dashboard</title>
+            <style>
+                * {{ box-sizing: border-box; }}
+                body {{ 
+                    font-family: 'Segoe UI', Arial, sans-serif; 
+                    background: #f0f2f5; 
+                    margin: 0;
+                    padding: 0;
+                }}
+                .header {{
+                    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+                    color: white;
+                    padding: 20px;
+                    margin-bottom: 20px;
+                    box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+                }}
+                .header h1 {{ margin: 0; font-size: 24px; }}
+                .header p {{ margin: 5px 0 0; opacity: 0.8; }}
+                .container {{ max-width: 1400px; margin: 0 auto; padding: 0 20px 20px; }}
+                .stats-grid {{
+                    display: grid;
+                    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+                    gap: 20px;
+                    margin-bottom: 30px;
+                }}
+                .card {{
+                    background: white;
+                    padding: 20px;
+                    border-radius: 12px;
+                    box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+                    text-align: center;
+                    transition: transform 0.2s;
+                }}
+                .card:hover {{ transform: translateY(-2px); }}
+                .card h3 {{
+                    margin: 0 0 10px;
+                    color: #7f8c8d;
+                    font-size: 14px;
+                    text-transform: uppercase;
+                    letter-spacing: 1px;
+                }}
+                .card .value {{
+                    font-size: 36px;
+                    font-weight: bold;
+                    color: #2c3e50;
+                }}
+                .section {{
+                    background: white;
+                    border-radius: 12px;
+                    padding: 20px;
+                    margin-bottom: 30px;
+                    box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+                }}
+                .section h2 {{
+                    margin: 0 0 20px;
+                    color: #2c3e50;
+                    font-size: 18px;
+                    border-left: 4px solid #3498db;
+                    padding-left: 15px;
+                }}
+                table {{
+                    width: 100%;
+                    border-collapse: collapse;
+                }}
+                th, td {{
+                    padding: 12px;
+                    text-align: left;
+                    border-bottom: 1px solid #e0e0e0;
+                }}
+                th {{
+                    background: #f8f9fa;
+                    font-weight: 600;
+                    color: #495057;
+                }}
+                .critical {{ color: #e74c3c; font-weight: bold; }}
+                .high {{ color: #e67e22; font-weight: bold; }}
+                .medium {{ color: #f39c12; }}
+                .low {{ color: #27ae60; }}
+                .badge {{
+                    display: inline-block;
+                    padding: 4px 10px;
+                    border-radius: 20px;
+                    font-size: 12px;
+                    font-weight: 500;
+                }}
+                .badge-active {{
+                    background: #d4edda;
+                    color: #155724;
+                }}
+                .badge-inactive {{
+                    background: #f8d7da;
+                    color: #721c24;
+                }}
+                .badge-unknown {{
+                    background: #e2e3e5;
+                    color: #383d41;
+                }}
+                .refresh-btn {{
+                    float: right;
+                    background: #3498db;
+                    color: white;
+                    border: none;
+                    padding: 8px 16px;
+                    border-radius: 6px;
+                    cursor: pointer;
+                    margin-bottom: 15px;
+                }}
+                .refresh-btn:hover {{
+                    background: #2980b9;
+                }}
+                @media (max-width: 768px) {{
+                    .stats-grid {{ grid-template-columns: repeat(2, 1fr); }}
+                    th, td {{ font-size: 12px; padding: 8px; }}
+                }}
+            </style>
+        </head>
+        <body>
+            <div class="header">
+                <h1>🔒 SmartFileGuard Central Dashboard</h1>
+                <p>Real-time security monitoring across your network</p>
             </div>
             
-            <div class="tabs">
-                <button class="tab active" onclick="showTab('alerts')">🚨 Alerts</button>
-                <button class="tab" onclick="showTab('nodes')">💻 Nodes</button>
-                <button class="tab" onclick="showTab('reports')">📊 Reports</button>
-                <button class="tab" onclick="showTab('export')">📤 Export</button>
-            </div>
-            
-            <!-- Alerts Tab -->
-            <div id="alerts-tab" class="tab-content active">
-                <div class="card">
-                    <h2>Recent Alerts</h2>
-                    <div style="overflow-x: auto;">
-                        <table>
-                            <thead><tr><th>Time</th><th>Node</th><th>Type</th><th>Severity</th><th>File</th><th>User</th><th>Risk</th></tr></thead>
-                            <tbody>
-                                {alerts_rows}
-                            </tbody>
-                        </table>
+            <div class="container">
+                <button class="refresh-btn" onclick="location.reload()">⟳ Refresh</button>
+                
+                <div class="stats-grid">
+                    <div class="card">
+                        <h3>Active Nodes</h3>
+                        <div class="value">{safe(stats.get('active_nodes', 0))}</div>
+                    </div>
+                    <div class="card">
+                        <h3>Total Nodes</h3>
+                        <div class="value">{safe(stats.get('total_nodes', 0))}</div>
+                    </div>
+                    <div class="card">
+                        <h3>Total Alerts</h3>
+                        <div class="value">{safe(stats.get('total_alerts', 0))}</div>
+                    </div>
+                    <div class="card">
+                        <h3>Last 24h</h3>
+                        <div class="value">{safe(stats.get('recent_alerts_24h', 0))}</div>
+                    </div>
+                    <div class="card">
+                        <h3>File Events</h3>
+                        <div class="value">{safe(stats.get('total_file_events', 0))}</div>
+                    </div>
+                    <div class="card">
+                        <h3>Unique Files</h3>
+                        <div class="value">{safe(stats.get('unique_files_tracked', 0))}</div>
                     </div>
                 </div>
-            </div>
-            
-            <!-- Nodes Tab -->
-            <div id="nodes-tab" class="tab-content">
-                <div class="card">
-                    <h2>Connected Nodes</h2>
+
+                <div class="section">
+                    <h2>💻 Connected Nodes</h2>
                     <div style="overflow-x: auto;">
                         <table>
-                            <thead><tr><th>Node Name</th><th>Group</th><th>IP Address</th><th>Last Seen</th><th>Status</th><th>Version</th></tr></thead>
+                            <thead>
+                                <tr>
+                                    <th>Node Name</th>
+                                    <th>Group</th>
+                                    <th>IP Address</th>
+                                    <th>Last Seen</th>
+                                    <th>Status</th>
+                                    <th>Version</th>
+                                </tr>
+                            </thead>
                             <tbody>
                                 {nodes_rows}
                             </tbody>
                         </table>
                     </div>
                 </div>
-            </div>
-            
-            <!-- Reports Tab -->
-            <div id="reports-tab" class="tab-content">
-                <div class="card">
-                    <h2>Generated Reports</h2>
+
+                <div class="section">
+                    <h2>🚨 Recent Alerts</h2>
                     <div style="overflow-x: auto;">
                         <table>
-                            <thead><tr><th>Report Name</th><th>Type</th><th>Format</th><th>Generated</th><th>Size</th><th>Actions</th></tr></thead>
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Node</th>
+                                    <th>Type</th>
+                                    <th>Severity</th>
+                                    <th>File</th>
+                                    <th>User</th>
+                                    <th>Risk</th>
+                                </tr>
+                            </thead>
                             <tbody>
-                                {reports_rows}
+                                {alerts_rows}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                
+                <div class="section">
+                    <h2>📊 Severity Breakdown</h2>
+                    <div style="overflow-x: auto;">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Severity</th>
+                                    <th>Count</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr><td class="critical">CRITICAL</td><td>{safe(severity_breakdown.get('CRITICAL', 0))}</td></tr>
+                                <tr><td class="high">HIGH</td><td>{safe(severity_breakdown.get('HIGH', 0))}</td></tr>
+                                <tr><td class="medium">MEDIUM</td><td>{safe(severity_breakdown.get('MEDIUM', 0))}</td></tr>
+                                <tr><td class="low">LOW</td><td>{safe(severity_breakdown.get('LOW', 0))}</td></tr>
                             </tbody>
                         </table>
                     </div>
                 </div>
             </div>
             
-            <!-- Export Tab -->
-            <div id="export-tab" class="tab-content">
-                <div class="card">
-                    <h2>Generate Report</h2>
-                    <form id="reportForm" onsubmit="generateReport(event)">
-                        <div class="report-form">
-                            <div class="form-group">
-                                <label>Report Type</label>
-                                <select name="report_type" id="report_type">
-                                    <option value="alerts">Alerts Report</option>
-                                    <option value="file-history">File History Report</option>
-                                    <option value="summary">Summary Report</option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label>Format</label>
-                                <select name="format" id="format">
-                                    <option value="csv">CSV</option>
-                                    <option value="json">JSON</option>
-                                    <option value="excel">Excel</option>
-                                    <option value="html">HTML</option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label>Node (optional)</label>
-                                <select name="node" id="node">
-                                    <option value="all">All Nodes</option>
-                                    {node_options}
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label>Severity (optional)</label>
-                                <select name="severity" id="severity">
-                                    <option value="all">All Severities</option>
-                                    <option value="CRITICAL">Critical</option>
-                                    <option value="HIGH">High</option>
-                                    <option value="MEDIUM">Medium</option>
-                                    <option value="LOW">Low</option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label>Start Date (optional)</label>
-                                <input type="date" name="start_date" id="start_date">
-                            </div>
-                            <div class="form-group">
-                                <label>End Date (optional)</label>
-                                <input type="date" name="end_date" id="end_date">
-                            </div>
-                            <div class="form-group">
-                                <button type="submit" class="btn btn-primary">📊 Generate Report</button>
-                            </div>
-                        </div>
-                    </form>
-                    <div id="reportResult" style="margin-top: 20px; display: none;"></div>
-                </div>
-            </div>
-        </div>
-        
-        <script>
-            function showTab(tabName) {
-                document.querySelectorAll('.tab-content').forEach(tab => tab.classList.remove('active'));
-                document.querySelectorAll('.tab').forEach(btn => btn.classList.remove('active'));
-                document.getElementById(tabName + '-tab').classList.add('active');
-                event.target.classList.add('active');
-            }
-            
-            async function generateReport(event) {
-                event.preventDefault();
-                const formData = new FormData(event.target);
-                const params = new URLSearchParams();
-                for (let [key, value] of formData) {
-                    if (value) params.append(key, value);
-                }
-                params.append('download', 'true');
-                
-                const reportType = document.getElementById('report_type').value;
-                let endpoint = '/api/report/alerts';
-                if (reportType === 'file-history') endpoint = '/api/report/file-history';
-                if (reportType === 'summary') endpoint = '/api/report/summary';
-                
-                const resultDiv = document.getElementById('reportResult');
-                resultDiv.innerHTML = '<div class="stat-card" style="text-align: center;">⏳ Generating report...</div>';
-                resultDiv.style.display = 'block';
-                
-                try {
-                    const response = await fetch(endpoint + '?' + params.toString(), {
-                        headers: { 'X-API-Key': '{api_key}' }
-                    });
-                    
-                    if (response.ok) {
-                        const blob = await response.blob();
-                        const url = window.URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = response.headers.get('Content-Disposition')?.split('filename=')[1] || 'report.csv';
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        window.URL.revokeObjectURL(url);
-                        resultDiv.innerHTML = '<div class="stat-card" style="text-align: center; color: #27ae60;">✅ Report generated and downloaded!</div>';
-                        setTimeout(() => { resultDiv.style.display = 'none'; }, 3000);
-                    } else {
-                        const error = await response.json();
-                        resultDiv.innerHTML = '<div class="stat-card" style="text-align: center; color: #e74c3c;">❌ Error: ' + (error.error || 'Unknown error') + '</div>';
-                    }
-                } catch (error) {
-                    resultDiv.innerHTML = '<div class="stat-card" style="text-align: center; color: #e74c3c;">❌ Network error: ' + error.message + '</div>';
-                }
-            }
-            
-            async function downloadReport(filename) {
-                window.location.href = '/api/report/download/' + filename + '?api_key={api_key}';
-            }
-            
-            async function deleteReport(filename, rowElement) {
-                if (!confirm('Delete report ' + filename + '?')) return;
-                try {
-                    const response = await fetch('/api/report/delete/' + filename, {
-                        method: 'DELETE',
-                        headers: { 'X-API-Key': '{api_key}' }
-                    });
-                    if (response.ok) {
-                        rowElement.remove();
-                    } else {
-                        alert('Failed to delete');
-                    }
-                } catch (error) {
-                    alert('Error: ' + error.message);
-                }
-            }
-        </script>
-    </body>
-    </html>
-    '''
-    
-    # Generate rows
-    def get_severity_class(severity):
-        classes = {'CRITICAL': 'critical', 'HIGH': 'high', 'MEDIUM': 'medium', 'LOW': 'low'}
-        return classes.get(severity, '')
-    
-    alerts_rows = ''.join([
-        f"<tr><td>{a['alert_time'][:19]}</td><td>{a.get('node_name', '-')}</td>"
-        f"<td>{a.get('alert_type', '-')[:25]}</td>"
-        f"<td class='{get_severity_class(a.get('severity', ''))}'>{a.get('severity', '-')}</td>"
-        f"<td>{a.get('file_path', '-').split('/')[-1][:35]}</td>"
-        f"<td>{a.get('user_name', '-')}</td>"
-        f"<td>{a.get('risk_score', 0):.0%}</td></tr>"
-        for a in recent_alerts[:30]
-    ])
-    
-    nodes_rows = ''.join([
-        f"<tr><td>{n['node_name']}</td><td>{n.get('node_group', '-')}</td>"
-        f"<td>{n.get('ip_address', '-')}</td><td>{n.get('last_seen', '-')[:19]}</td>"
-        f"<td><span class='badge badge-{n.get('status', 'inactive')}'>{n.get('status', 'unknown')}</span></td>"
-        f"<td>{n.get('version', '-')}</td></tr>"
-        for n in nodes
-    ])
-    
-    reports_rows = ''.join([
-        f"<tr><td>{r['report_name']}</td><td>{r.get('report_type', '-')}</td>"
-        f"<td>{r.get('format', '-').upper()}</td><td>{r.get('generated_at', '-')[:19]}</td>"
-        f"<td>{r.get('file_size', 0) // 1024 if r.get('file_exists') else '-'} KB</td>"
-        f"<td><button class='btn btn-primary btn-sm' onclick='downloadReport(\"{r['report_name']}\")'>Download</button> "
-        f"<button class='btn btn-danger btn-sm' onclick='deleteReport(\"{r['report_name']}\", this.parentElement.parentElement)'>Delete</button></td></tr>"
-        for r in reports[:20]
-    ])
-    
-    node_options = ''.join([
-        f"<option value='{n['node_name']}'>{n['node_name']}</option>"
-        for n in nodes
-    ])
-    
-    return html.format(
-        active_nodes=stats['active_nodes'],
-        total_alerts=stats['total_alerts'],
-        recent_alerts=stats['recent_alerts_24h'],
-        total_events=stats.get('total_file_events', 0),
-        alerts_rows=alerts_rows,
-        nodes_rows=nodes_rows,
-        reports_rows=reports_rows,
-        node_options=node_options,
-        api_key=NetworkConfig.API_KEY
-    )
+            <script>
+                // Auto-refresh every 30 seconds
+                setTimeout(function() {{
+                    location.reload();
+                }}, 30000);
+            </script>
+        </body>
+        </html>
+        '''
+
+        return html
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return f"""
+        <!DOCTYPE html>
+        <html>
+        <head><title>Dashboard Error</title></head>
+        <body style="font-family: Arial; padding: 20px;">
+            <h1>❌ Dashboard Error</h1>
+            <p><strong>Error:</strong> {str(e)}</p>
+            <pre>{traceback.format_exc()}</pre>
+            <hr>
+            <p><small>SmartFileGuard v2.1.0</small></p>
+        </body>
+        </html>
+        """, 500
 
 
 def main():
@@ -1363,7 +1371,7 @@ def main():
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║  Server URL:  http://{NetworkConfig.SERVER_HOST}:{NetworkConfig.SERVER_PORT}                    ║
 ║  Dashboard:   http://{NetworkConfig.SERVER_HOST}:{NetworkConfig.SERVER_PORT}/dashboard          ║
-║  API Key:     {NetworkConfig.API_KEY[:30]}...                                        ║
+║  API Key:     {NetworkConfig.API_KEY[:30] if NetworkConfig.API_KEY else 'NOT_SET'}...                                        ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║  📊 Report Endpoints:                                                        ║
 ║    GET/POST  /api/report/alerts      - Generate alerts report                ║
